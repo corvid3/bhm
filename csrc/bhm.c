@@ -6,80 +6,95 @@
 
 #define assertb(bhm, expr)                                                     \
   if (!(expr))                                                                 \
-  ((bhm)->policy.abort((bhm), (bhm)->policy.policy_data, __LINE__))
+  ((bhm)->_policy->abort(bhm, __LINE__))
 
 struct bhm
-bhm_create(unsigned node_size,
-           unsigned key_offset,
-           struct bhm_policy policy,
-           bhm_deleter deleter,
-           bhm_probe_keycmp keycmp,
-           bhm_hasher hasher)
+bhm_create(struct bhm_type const* type, struct bhm_policy const* policy)
 {
   struct bhm out;
   out.ptr = NULL;
   out.bk = NULL;
-  out.nodesize = node_size;
-  out.key_offset = key_offset;
   out.size = 0;
   out.capacity = 0;
-  out.max_size = 0;
-  out.hasher = hasher;
-  out.deleter = deleter;
-  out.keycmp = keycmp;
-  out.policy = policy;
+  out._type = type;
+  out._policy = policy;
   return out;
 }
 
 void
 bhm_destroy(struct bhm* bhm)
 {
-  if (bhm->deleter) {
+  if (bhm->_type->deleter) {
     for (unsigned i = 0; i < bhm->capacity; i++)
       if (bhm->bk[i] != BHM_NONE)
-        bhm->deleter(bhm, i);
+        bhm->_type->deleter(bhm, i);
   }
 
-  bhm->policy.free(bhm, bhm->policy.policy_data, bhm->ptr, bhm->bk);
+  bhm->_policy->free(bhm);
 }
 
 static inline void*
 at(struct bhm* bhm, bhm_node idx)
 {
-  return bhm->ptr + bhm->nodesize * idx;
+  return bhm->ptr + bhm->_type->membs * idx;
 }
 
 static inline void*
 get_key(struct bhm* bhm, void* data)
 {
-  return (char*)data + bhm->key_offset;
+  return (char*)data + bhm->_type->keyoff;
 }
 
 static inline unsigned
 hashk(struct bhm* bhm, void* key)
 {
-  unsigned hash = bhm->hasher(key);
+  unsigned hash = bhm->_type->hasher(key);
   /* -1 is a reserved value */
   if (hash == -1u)
     hash -= 1;
   return hash;
 }
 
+static inline float
+clf(struct bhm const* restrict bhm)
+{
+  return (float)bhm->size / bhm->capacity;
+}
+
+/* rehashes a hash map from a new allocation.
+ * mutates bhm */
+static void
+rehash(struct bhm* bhm, struct bhm_allocator_out new_alloc)
+{
+  assertb(bhm, new_alloc.size > bhm->size);
+
+  struct bhm new;
+  new.ptr = new_alloc.ptr;
+  new.bk = new_alloc.bk;
+  new.capacity = new_alloc.size;
+  new.size = 0;
+  new.userdata = bhm->userdata;
+  new._policy = bhm->_policy;
+  new._type = bhm->_type;
+
+  for (bhm_node i = 0; i < new_alloc.size; i++)
+    new.bk[i] = BHM_NONE;
+
+  for (bhm_node i = 0; i < bhm->size; i++) {
+    if (bhm->bk[i] == BHM_NONE)
+      continue;
+    bhm_insert(&new, at(bhm, i));
+  }
+
+  bhm_destroy(bhm);
+  *bhm = new;
+}
+
 bhm_node
 bhm_insert(struct bhm* bhm, void* data)
 {
-  if (bhm->size + 1 >= bhm->max_size) {
-    unsigned const old_cap = bhm->capacity;
-    struct bhm_allocator_out out =
-      bhm->policy.resize(bhm, bhm->policy.policy_data, bhm->ptr, bhm->bk);
-    bhm->ptr = out.data_array;
-    bhm->bk = out.bk_array;
-    bhm->capacity = out.size;
-    bhm->max_size = (float)bhm->capacity * bhm->policy.max_load_factor;
-
-    for (unsigned i = old_cap; i < bhm->capacity; i++)
-      bhm->bk[i] = BHM_NONE;
-  }
+  if (clf(bhm) >= bhm->_policy->max_load_factor)
+    rehash(bhm, bhm->_policy->resize(bhm, BHM_GROW));
 
   assertb(bhm, bhm->size < bhm->capacity);
 
@@ -89,14 +104,15 @@ bhm_insert(struct bhm* bhm, void* data)
   bhm_node idx = hash % bhm->capacity;
   while (bhm->bk[idx] != BHM_NONE) {
     /* replacement algorithm */
-    if (bhm->keycmp(get_key(bhm, at(bhm, idx)), get_key(bhm, data)))
+    if (bhm->_type->keycmp(get_key(bhm, at(bhm, idx)), get_key(bhm, data)))
       break;
 
     idx = (idx + 1 > bhm->capacity) ? 0 : idx + 1;
   }
 
   bhm->bk[idx] = hash;
-  __builtin_memcpy(bhm->ptr + (idx * bhm->nodesize), data, bhm->nodesize);
+  __builtin_memcpy(
+    bhm->ptr + (idx * bhm->_type->membs), data, bhm->_type->membs);
   bhm->size++;
 
   return idx;
@@ -109,7 +125,7 @@ bhm_find(struct bhm* bhm, void* key)
 
   unsigned idx = hashk(bhm, key) % bhm->capacity;
   while (bhm->bk[idx] != BHM_NONE) {
-    if (bhm->keycmp(key, at(bhm, idx)))
+    if (bhm->_type->keycmp(key, at(bhm, idx)))
       return idx;
 
     idx = (idx + 1 > bhm->capacity) ? 0 : idx + 1;
@@ -122,8 +138,10 @@ void*
 bhm_get(struct bhm* bhm, bhm_node node)
 {
   assertb(bhm, node < bhm->capacity);
-  if (node == BHM_NONE)
+
+  if (node == BHM_NONE || bhm->bk[node] == BHM_NONE)
     return 0;
+
   return at(bhm, node);
 }
 
@@ -155,4 +173,8 @@ bhm_remove(struct bhm* bhm, void* key)
 
   /* TODO: resize down? */
   bhm->size--;
+
+  if (bhm->_policy->min_load_factor != 0.0f &&
+      clf(bhm) < bhm->_policy->min_load_factor)
+    rehash(bhm, bhm->_policy->resize(bhm, BHM_SHRINK));
 }

@@ -6,57 +6,54 @@ struct bhm;
 typedef unsigned bhm_node;
 typedef unsigned bhm_bookkeeping_info;
 
-typedef unsigned (*bhm_hasher)(void* userdata);
-typedef void (*bhm_deleter)(struct bhm*, bhm_node);
+enum bhm_allocation_request
+{
+  BHM_GROW,
+  BHM_SHRINK,
+};
 
-typedef bhm_node (*bhm_policy_select)(struct bhm*, void* userdata);
-typedef void (*bhm_policy_insert_hook)(struct bhm*, void* userdata, bhm_node);
-typedef void (*bhm_policy_remove_hook)(struct bhm*, void* userdata, bhm_node);
+typedef unsigned (*bhm_hasher)(void*);
+typedef void (*bhm_deleter)(struct bhm*, bhm_node);
+typedef bhm_node (*bhm_policy_select)(struct bhm*);
+typedef void (*bhm_policy_insert_hook)(struct bhm*, bhm_node);
+typedef void (*bhm_policy_remove_hook)(struct bhm*, bhm_node);
 
 /* panic function called by bhm in case of internal failure
  * internal source line is provided for debugging/bug reports
  */
-typedef void (*bhm_abort)(struct bhm*,
-                          void* userdata,
-                          int internal_source_line);
+typedef void (*bhm_abort)(struct bhm*, int internal_source_line);
+typedef void (*bhm_free)(struct bhm*);
 
-typedef void (*bhm_free)(struct bhm*,
-                         void* userdata,
-                         void* array,
-                         bhm_bookkeeping_info* bk);
+typedef struct bhm_allocator_out (*bhm_page_allocator)(struct bhm*);
+typedef struct bhm_allocator_out (
+  *bhm_reallocator)(struct bhm*, enum bhm_allocation_request req);
 
-typedef struct bhm_allocator_out (*bhm_page_allocator)(struct bhm*,
-                                                       void* userdata);
-
-typedef struct bhm_allocator_out (*bhm_reallocator)(struct bhm*,
-                                                    void* userdata,
-                                                    void* array,
-                                                    bhm_bookkeeping_info* bk);
-
-/* return 1 on equal */
+/* return 1 on equal, 0 otherwise */
 typedef int (*bhm_probe_keycmp)(void* lhs, void* rhs);
 
 struct bhm_allocator_out
 {
-  void* data_array;
-  bhm_bookkeeping_info* bk_array;
+  void* ptr;
+  bhm_bookkeeping_info* bk;
   unsigned size;
 };
 
 struct bhm_policy
 {
-  /* defaults to 0.75f */
+  /* at which % of array fullness doesf the
+   * implementation try to grow the array
+   * good value to use is 0.75f */
   float max_load_factor;
 
-  /* userdata to pass to the user policy functions */
-  void* policy_data;
+  /* at which % of array fullness does the
+   * implementation try to shrink the array
+   * good value to use is 0.25f
+   * set to 0.0f to disable shrinking
+   */
+  float min_load_factor;
 
   bhm_abort abort;
-
-  /* hook function ran whenever a node is inserted */
   bhm_policy_insert_hook insert_hook;
-
-  /* hook function ran whenever a node is removed */
   bhm_policy_remove_hook remove_hook;
 
   /* function that is called whenever a tree runs out of space
@@ -67,34 +64,35 @@ struct bhm_policy
    * inserted function. if free is non-existent or fails,
    * then the insert operation shall fail.
    */
+  bhm_policy_select select;
   bhm_reallocator resize;
   bhm_free free;
-  bhm_policy_select select;
+};
+
+/* typeinfo for the member type
+ * of a given bhm */
+struct bhm_type
+{
+  unsigned membs;
+  unsigned keyoff;
+  bhm_hasher hasher;
+  bhm_probe_keycmp keycmp;
+  bhm_deleter deleter;
 };
 
 struct bhm
 {
   char* ptr;
   bhm_bookkeeping_info* bk;
-  unsigned nodesize;
-  unsigned key_offset;
+  void* userdata;
   unsigned size;
   unsigned capacity;
-  /* capacity * policy.load_factor */
-  unsigned max_size;
-  bhm_hasher hasher;
-  bhm_probe_keycmp keycmp;
-  bhm_deleter deleter;
-  struct bhm_policy policy;
+  struct bhm_policy const* _policy;
+  struct bhm_type const* _type;
 };
 
 struct bhm
-bhm_create(unsigned node_size,
-           unsigned key_offset,
-           struct bhm_policy policy,
-           bhm_deleter deleter,
-           bhm_probe_keycmp key,
-           bhm_hasher hasher);
+bhm_create(struct bhm_type const* type, struct bhm_policy const* policy);
 
 void
 bhm_destroy(struct bhm*);
@@ -124,49 +122,45 @@ bhm_remove(struct bhm*, void* key);
 #endif
 
 static inline void
-bhm_default_policy_free(struct bhm* tree,
-                        void* user,
-                        void* array,
-                        bhm_bookkeeping_info* bk)
+bhm_default_policy_free(struct bhm* bhm)
 {
-  (void)tree;
-  (void)user;
-
-  free(array);
-  free(bk);
+  free(bhm->ptr);
+  free(bhm->bk);
 }
 
 static inline struct bhm_allocator_out
-bhm_default_policy_resize(struct bhm* bhm,
-                          void* user,
-                          void* array,
-                          bhm_bookkeeping_info* bk)
+bhm_default_policy_resize(struct bhm* bhm, enum bhm_allocation_request req)
 {
-  (void)user;
-
   struct bhm_allocator_out out;
   unsigned old_cap = bhm->capacity;
   unsigned new_cap = 0;
-  if (old_cap == 0)
-    new_cap = BHM_DEFAULT_CAPACITY;
-  else
-    new_cap = old_cap * 1.5;
+
+  switch (req) {
+    case BHM_GROW:
+      if (old_cap == 0)
+        new_cap = BHM_DEFAULT_CAPACITY;
+      else
+        new_cap = old_cap * 1.5;
+      break;
+
+    case BHM_SHRINK:
+      if (old_cap != 0)
+        new_cap = old_cap * 0.5f;
+      break;
+  }
 
   /* smallest allocation size is 32 nodes */
   new_cap = (new_cap < 32) ? 32 : new_cap;
-
-  out.bk_array = realloc(bk, sizeof *bk * new_cap);
-  out.data_array = realloc(array, bhm->nodesize * new_cap);
+  out.bk = malloc(sizeof(bhm_bookkeeping_info) * new_cap);
+  out.ptr = malloc(bhm->_type->membs * new_cap);
   out.size = new_cap;
-
   return out;
 }
 
 static inline void
-bhm_default_abort(struct bhm* tree, void* userdata, int line_no)
+bhm_default_abort(struct bhm* tree, int line_no)
 {
   (void)tree;
-  (void)userdata;
   fprintf(stderr, "bhm INTERNAL ABORT: line %i\n", line_no);
   abort();
 }
@@ -175,7 +169,6 @@ static inline struct bhm_policy
 bhm_create_default_policy()
 {
   struct bhm_policy out;
-  out.policy_data = 0;
   out.insert_hook = 0;
   out.remove_hook = 0;
   out.max_load_factor = 0.75f;
@@ -190,7 +183,7 @@ bhm_create_default_policy()
 
 struct bhm_string
 {
-  char const* ptr;
+  char* ptr;
 
   /* if -1u, use null delimiter */
   unsigned len;
