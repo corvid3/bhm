@@ -87,8 +87,13 @@ bhm_insert(struct bhm* bhm, void* data)
 
   /* linear probing */
   bhm_node idx = hash % bhm->capacity;
-  while (bhm->bk[idx] != BHM_NONE)
+  while (bhm->bk[idx] != BHM_NONE) {
+    /* replacement algorithm */
+    if (bhm->keycmp(get_key(bhm, at(bhm, idx)), get_key(bhm, data)))
+      break;
+
     idx = (idx + 1 > bhm->capacity) ? 0 : idx + 1;
+  }
 
   bhm->bk[idx] = hash;
   __builtin_memcpy(bhm->ptr + (idx * bhm->nodesize), data, bhm->nodesize);
