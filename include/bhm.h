@@ -8,7 +8,17 @@ typedef unsigned bhm_bookkeeping_info;
 
 enum bhm_allocation_request
 {
+  /* bhm is requesting that the capacity
+   * of the internal buffers should grow.
+   * the allocator should try to return newly allocated
+   * buffers that are larger than the current capacity */
   BHM_GROW,
+
+  /* bhm is requesting that the capacity of
+   * the internal buffers should shrink.
+   * the allocator should try to return newly allocated
+   * buffers that are smaller than the current capacity,
+   * but larger than the size. */
   BHM_SHRINK,
 };
 
@@ -22,14 +32,16 @@ typedef void (*bhm_policy_remove_hook)(struct bhm*, bhm_node);
  * internal source line is provided for debugging/bug reports
  */
 typedef void (*bhm_abort)(struct bhm*, int internal_source_line);
+
+/* callback that requests the internal bhm buffers
+ * are to be freed (bhm->ptr & bhm->bk) */
 typedef void (*bhm_free)(struct bhm*);
 
-typedef struct bhm_allocator_out (*bhm_page_allocator)(struct bhm*);
 typedef struct bhm_allocator_out (
-  *bhm_reallocator)(struct bhm*, enum bhm_allocation_request req);
+  *bhm_allocator)(struct bhm const*, enum bhm_allocation_request req);
 
 /* return 1 on equal, 0 otherwise */
-typedef int (*bhm_probe_keycmp)(void* lhs, void* rhs);
+typedef int (*bhm_probe_keycmp)(struct bhm*, void* lhs, void* rhs);
 
 struct bhm_allocator_out
 {
@@ -65,7 +77,10 @@ struct bhm_policy
    * then the insert operation shall fail.
    */
   bhm_policy_select select;
-  bhm_reallocator resize;
+
+  /* the allocator should return newly allocated buffers,
+   * not releasing or reusing the previous internal buffer */
+  bhm_allocator alloc;
   bhm_free free;
 };
 
@@ -90,6 +105,15 @@ struct bhm
   struct bhm_policy const* _policy;
   struct bhm_type const* _type;
 };
+
+#define bhm_usage(bhm)                                                         \
+  ((bhm).capacity * (sizeof(bhm_bookkeeping_info) + (bhm)._type->membs))
+
+#define bhm_foreach(bhm, idx)                                                  \
+  for (bhm_node idx = 0; (idx) < (bhm).capacity; (idx)++)                      \
+    if ((bhm).bk[idx] == BHM_NONE)                                             \
+      continue;                                                                \
+    else
 
 struct bhm
 bhm_create(struct bhm_type const* type, struct bhm_policy const* policy);
@@ -121,6 +145,26 @@ bhm_remove(struct bhm*, void* key);
 #define BHM_DEFAULT_CAPACITY 64
 #endif
 
+#ifndef BHM_DEFAULT_LOAD_FACTOR
+#define BHM_DEFAULT_LOAD_FACTOR 0.8
+#endif
+
+#ifndef BHM_DEFAULT_MIN_LOAD_FACTOR
+#define BHM_DEFAULT_MIN_LOAD_FACTOR 0.33
+#endif
+
+#ifndef BHM_DEFAULT_CAPACITY_GROWTH
+#define BHM_DEFAULT_CAPACITY_GROWTH (1.5f)
+#endif
+
+#ifndef BHM_DEFAULT_CAPACITY_SHRINK
+#define BHM_DEFAULT_CAPACITY_SHRINK (0.5f)
+#endif
+
+#ifndef BHM_DEFAULT_MIN_CAPACITY
+#define BHM_DEFAULT_MIN_CAPACITY 24
+#endif
+
 static inline void
 bhm_default_policy_free(struct bhm* bhm)
 {
@@ -129,7 +173,8 @@ bhm_default_policy_free(struct bhm* bhm)
 }
 
 static inline struct bhm_allocator_out
-bhm_default_policy_resize(struct bhm* bhm, enum bhm_allocation_request req)
+bhm_default_policy_resize(struct bhm const* bhm,
+                          enum bhm_allocation_request req)
 {
   struct bhm_allocator_out out;
   unsigned old_cap = bhm->capacity;
@@ -140,19 +185,20 @@ bhm_default_policy_resize(struct bhm* bhm, enum bhm_allocation_request req)
       if (old_cap == 0)
         new_cap = BHM_DEFAULT_CAPACITY;
       else
-        new_cap = old_cap * 1.5;
+        new_cap = BHM_DEFAULT_CAPACITY_GROWTH * (float)old_cap;
       break;
 
     case BHM_SHRINK:
       if (old_cap != 0)
-        new_cap = old_cap * 0.5f;
+        new_cap = BHM_SHRINK * old_cap;
       break;
   }
 
   /* smallest allocation size is 32 nodes */
-  new_cap = (new_cap < 32) ? 32 : new_cap;
+  new_cap =
+    (new_cap < BHM_DEFAULT_MIN_CAPACITY) ? BHM_DEFAULT_MIN_CAPACITY : new_cap;
   out.bk = malloc(sizeof(bhm_bookkeeping_info) * new_cap);
-  out.ptr = malloc(bhm->_type->membs * new_cap);
+  out.ptr = malloc((unsigned long)new_cap * bhm->_type->membs);
   out.size = new_cap;
   return out;
 }
@@ -171,9 +217,10 @@ bhm_create_default_policy()
   struct bhm_policy out;
   out.insert_hook = 0;
   out.remove_hook = 0;
-  out.max_load_factor = 0.75f;
+  out.max_load_factor = BHM_DEFAULT_LOAD_FACTOR;
+  out.min_load_factor = BHM_DEFAULT_MIN_LOAD_FACTOR;
   out.abort = bhm_default_abort;
-  out.resize = bhm_default_policy_resize;
+  out.alloc = bhm_default_policy_resize;
   out.free = bhm_default_policy_free;
   out.select = 0;
   return out;
@@ -194,15 +241,19 @@ bhm_string_hasher(struct bhm_string* string)
 {
   unsigned h = 0;
   unsigned len = 0;
-  if (string->len == -1u) {
+
+  if (string->len == -1U) {
     for (char const* c = string->ptr; *c; c++)
       len++;
     string->len = len;
-  } else
+  } else {
     len = string->len;
+  }
+
+  int const exp = 31;
 
   for (unsigned i = 0; i < string->len; i++)
-    h = h * 31 + string->ptr[i];
+    h = h * exp + string->ptr[i];
   return h;
 }
 
@@ -211,13 +262,13 @@ bhm_string_cmp(struct bhm_string* lhs, struct bhm_string* rhs)
 {
   unsigned lhsl = 0;
   unsigned rhsl = 0;
-  if (lhs->len == -1u) {
+  if (lhs->len == -1U) {
     for (char const* c = lhs->ptr; *c; c++)
       lhsl++;
     lhs->len = lhsl;
   }
 
-  if (rhs->len == -1u) {
+  if (rhs->len == -1U) {
     for (char const* c = rhs->ptr; *c; c++)
       rhsl++;
     rhs->len = rhsl;

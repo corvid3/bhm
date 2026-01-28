@@ -1,5 +1,7 @@
 #include "bhm.h"
 
+#include <stddef.h>
+
 #ifndef NULL
 #define NULL (0)
 #endif
@@ -36,7 +38,7 @@ bhm_destroy(struct bhm* bhm)
 static inline void*
 at(struct bhm* bhm, bhm_node idx)
 {
-  return bhm->ptr + bhm->_type->membs * idx;
+  return bhm->ptr + (size_t)(bhm->_type->membs * idx);
 }
 
 static inline void*
@@ -50,7 +52,7 @@ hashk(struct bhm* bhm, void* key)
 {
   unsigned hash = bhm->_type->hasher(key);
   /* -1 is a reserved value */
-  if (hash == -1u)
+  if (hash == -1U)
     hash -= 1;
   return hash;
 }
@@ -58,8 +60,11 @@ hashk(struct bhm* bhm, void* key)
 static inline float
 clf(struct bhm const* restrict bhm)
 {
-  return (float)bhm->size / bhm->capacity;
+  return (float)bhm->size / (float)bhm->capacity;
 }
+
+/* FIXME: rehash can potentially incur infinite recursion
+ * because of the call to bhm_insert. fix that later */
 
 /* rehashes a hash map from a new allocation.
  * mutates bhm */
@@ -67,6 +72,8 @@ static void
 rehash(struct bhm* bhm, struct bhm_allocator_out new_alloc)
 {
   assertb(bhm, new_alloc.size > bhm->size);
+  assertb(bhm, new_alloc.ptr);
+  assertb(bhm, new_alloc.bk);
 
   struct bhm new;
   new.ptr = new_alloc.ptr;
@@ -93,18 +100,18 @@ rehash(struct bhm* bhm, struct bhm_allocator_out new_alloc)
 bhm_node
 bhm_insert(struct bhm* bhm, void* data)
 {
-  if (clf(bhm) >= bhm->_policy->max_load_factor)
-    rehash(bhm, bhm->_policy->resize(bhm, BHM_GROW));
+  if (bhm->capacity == 0 || clf(bhm) >= bhm->_policy->max_load_factor)
+    rehash(bhm, bhm->_policy->alloc(bhm, BHM_GROW));
 
   assertb(bhm, bhm->size < bhm->capacity);
 
-  unsigned hash = hashk(bhm, get_key(bhm, data));
+  unsigned const hash = hashk(bhm, get_key(bhm, data));
 
   /* linear probing */
   bhm_node idx = hash % bhm->capacity;
   while (bhm->bk[idx] != BHM_NONE) {
     /* replacement algorithm */
-    if (bhm->_type->keycmp(get_key(bhm, at(bhm, idx)), get_key(bhm, data)))
+    if (bhm->_type->keycmp(bhm, get_key(bhm, at(bhm, idx)), get_key(bhm, data)))
       break;
 
     idx = (idx + 1 > bhm->capacity) ? 0 : idx + 1;
@@ -112,7 +119,7 @@ bhm_insert(struct bhm* bhm, void* data)
 
   bhm->bk[idx] = hash;
   __builtin_memcpy(
-    bhm->ptr + (idx * bhm->_type->membs), data, bhm->_type->membs);
+    bhm->ptr + (size_t)(idx * bhm->_type->membs), data, bhm->_type->membs);
   bhm->size++;
 
   return idx;
@@ -121,11 +128,14 @@ bhm_insert(struct bhm* bhm, void* data)
 bhm_node
 bhm_find(struct bhm* bhm, void* key)
 {
+  if (bhm->size == 0)
+    return BHM_NONE;
+
   assertb(bhm, bhm->size < bhm->capacity);
 
   unsigned idx = hashk(bhm, key) % bhm->capacity;
   while (bhm->bk[idx] != BHM_NONE) {
-    if (bhm->_type->keycmp(key, at(bhm, idx)))
+    if (bhm->_type->keycmp(bhm, key, at(bhm, idx)) == 0)
       return idx;
 
     idx = (idx + 1 > bhm->capacity) ? 0 : idx + 1;
@@ -174,7 +184,7 @@ bhm_remove(struct bhm* bhm, void* key)
   /* TODO: resize down? */
   bhm->size--;
 
-  if (bhm->_policy->min_load_factor != 0.0f &&
+  if (bhm->_policy->min_load_factor != 0.0F &&
       clf(bhm) < bhm->_policy->min_load_factor)
-    rehash(bhm, bhm->_policy->resize(bhm, BHM_SHRINK));
+    rehash(bhm, bhm->_policy->alloc(bhm, BHM_SHRINK));
 }
