@@ -111,7 +111,8 @@ bhm_insert(struct bhm* bhm, void* data)
   bhm_node idx = hash % bhm->capacity;
   while (bhm->bk[idx] != BHM_NONE) {
     /* replacement algorithm */
-    if (bhm->_type->keycmp(bhm, get_key(bhm, at(bhm, idx)), get_key(bhm, data)))
+    if (bhm->_type->keycmp(
+          bhm, get_key(bhm, at(bhm, idx)), get_key(bhm, data)) == 0)
       break;
 
     idx = (idx + 1 > bhm->capacity) ? 0 : idx + 1;
@@ -147,9 +148,12 @@ bhm_find(struct bhm* bhm, void* key)
 void*
 bhm_get(struct bhm* bhm, bhm_node node)
 {
+  if (node == BHM_NONE)
+    return 0;
+
   assertb(bhm, node < bhm->capacity);
 
-  if (node == BHM_NONE || bhm->bk[node] == BHM_NONE)
+  if (bhm->bk[node] == BHM_NONE)
     return 0;
 
   return at(bhm, node);
