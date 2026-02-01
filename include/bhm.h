@@ -41,7 +41,7 @@ typedef struct bhm_allocator_out (
   *bhm_allocator)(struct bhm const*, enum bhm_allocation_request req);
 
 /* return 1 on equal, 0 otherwise */
-typedef int (*bhm_probe_keycmp)(struct bhm*, void* lhs, void* rhs);
+typedef int (*bhm_probe)(struct bhm*, void* lhs, void* rhs);
 
 struct bhm_allocator_out
 {
@@ -91,7 +91,7 @@ struct bhm_type
   unsigned membs;
   unsigned keyoff;
   bhm_hasher hasher;
-  bhm_probe_keycmp keycmp;
+  bhm_probe keycmp;
   bhm_deleter deleter;
 };
 

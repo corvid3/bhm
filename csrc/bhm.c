@@ -63,8 +63,46 @@ clf(struct bhm const* restrict bhm)
   return (float)bhm->size / (float)bhm->capacity;
 }
 
-/* FIXME: rehash can potentially incur infinite recursion
- * because of the call to bhm_insert. fix that later */
+struct linear_probe
+{
+  bhm_node idx;
+  unsigned hash;
+};
+
+/* linear probing
+ * returns either the found key or a suitable linear-probe empty bucket */
+[[gnu::hot]]
+static struct linear_probe
+internal_linear_probe(struct bhm* bhm, void* key)
+{
+  unsigned const hash = hashk(bhm, key);
+  bhm_node idx = hash % bhm->capacity;
+
+  while (bhm->bk[idx] != BHM_NONE) {
+    void* array_data = at(bhm, idx);
+
+    /* replacement algorithm */
+    if (bhm->_type->keycmp(bhm, get_key(bhm, array_data), key))
+      break;
+
+    idx = (idx + 1 >= bhm->capacity) ? 0 : idx + 1;
+  }
+
+  return (struct linear_probe){ idx, hash };
+}
+
+[[gnu::hot]]
+static inline void
+overwrite(struct bhm* bhm,
+          struct linear_probe const probe,
+          void* const restrict data)
+{
+  assertb(bhm, probe.idx < bhm->capacity);
+
+  bhm->bk[probe.idx] = probe.hash;
+  __builtin_memcpy(at(bhm, probe.idx), data, bhm->_type->membs);
+  bhm->size++;
+}
 
 /* rehashes a hash map from a new allocation.
  * mutates bhm */
@@ -84,46 +122,43 @@ rehash(struct bhm* bhm, struct bhm_allocator_out new_alloc)
   new._policy = bhm->_policy;
   new._type = bhm->_type;
 
-  for (bhm_node i = 0; i < new_alloc.size; i++)
+  /* initialize the new bookkeeping array */
+  for (bhm_node i = 0; i < new.capacity; i++)
     new.bk[i] = BHM_NONE;
 
-  for (bhm_node i = 0; i < bhm->size; i++) {
+  /* iterate through the old array & rehash the buckets into
+   * the newly allocated hash map structure */
+  for (bhm_node i = 0; i < bhm->capacity; i++) {
     if (bhm->bk[i] == BHM_NONE)
       continue;
-    bhm_insert(&new, at(bhm, i));
+
+    void* old_data = at(bhm, i);
+    void* old_key = get_key(bhm, old_data);
+
+    struct linear_probe const probe = internal_linear_probe(&new, old_key);
+    overwrite(&new, probe, old_data);
   }
 
-  bhm_destroy(bhm);
+  /* destroy the old hash map allocations */
+  bhm->_policy->free(bhm);
+
+  /* overwrite */
   *bhm = new;
 }
 
 bhm_node
 bhm_insert(struct bhm* bhm, void* data)
 {
-  if (bhm->capacity == 0 || clf(bhm) >= bhm->_policy->max_load_factor)
+  if (bhm->capacity == 0 || clf(bhm) >= bhm->_policy->max_load_factor) {
     rehash(bhm, bhm->_policy->alloc(bhm, BHM_GROW));
+  }
 
   assertb(bhm, bhm->size < bhm->capacity);
 
-  unsigned const hash = hashk(bhm, get_key(bhm, data));
-
-  /* linear probing */
-  bhm_node idx = hash % bhm->capacity;
-  while (bhm->bk[idx] != BHM_NONE) {
-    /* replacement algorithm */
-    if (bhm->_type->keycmp(
-          bhm, get_key(bhm, at(bhm, idx)), get_key(bhm, data)) == 0)
-      break;
-
-    idx = (idx + 1 > bhm->capacity) ? 0 : idx + 1;
-  }
-
-  bhm->bk[idx] = hash;
-  __builtin_memcpy(
-    bhm->ptr + (size_t)(idx * bhm->_type->membs), data, bhm->_type->membs);
-  bhm->size++;
-
-  return idx;
+  void* key = get_key(bhm, data);
+  struct linear_probe const probe = internal_linear_probe(bhm, key);
+  overwrite(bhm, probe, data);
+  return probe.idx;
 }
 
 bhm_node
@@ -133,16 +168,12 @@ bhm_find(struct bhm* bhm, void* key)
     return BHM_NONE;
 
   assertb(bhm, bhm->size < bhm->capacity);
+  struct linear_probe const probe = internal_linear_probe(bhm, key);
 
-  unsigned idx = hashk(bhm, key) % bhm->capacity;
-  while (bhm->bk[idx] != BHM_NONE) {
-    if (bhm->_type->keycmp(bhm, key, at(bhm, idx)) == 0)
-      return idx;
+  if (bhm->bk[probe.idx] == BHM_NONE)
+    return BHM_NONE;
 
-    idx = (idx + 1 > bhm->capacity) ? 0 : idx + 1;
-  }
-
-  return BHM_NONE;
+  return probe.idx;
 }
 
 void*
