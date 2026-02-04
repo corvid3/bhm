@@ -50,7 +50,7 @@ get_key(struct bhm* bhm, void* data)
 static inline unsigned
 hashk(struct bhm* bhm, void* key)
 {
-  unsigned hash = bhm->_type->hasher(key);
+  unsigned hash = bhm->_type->hasher(bhm->userdata, key);
   /* -1 is a reserved value */
   if (hash == -1U)
     hash -= 1;
@@ -82,7 +82,7 @@ internal_linear_probe(struct bhm* bhm, void* key)
     void* array_data = at(bhm, idx);
 
     /* replacement algorithm */
-    if (bhm->_type->keycmp(bhm, get_key(bhm, array_data), key))
+    if (bhm->_type->keycmp(bhm->userdata, get_key(bhm, array_data), key))
       break;
 
     idx = (idx + 1 >= bhm->capacity) ? 0 : idx + 1;
@@ -99,7 +99,7 @@ overwrite(struct bhm* bhm,
 {
   assertb(bhm, probe.idx < bhm->capacity);
 
-  bhm->bk[probe.idx] = probe.hash;
+  bhm->bk[probe.idx] = probe.hash % bhm->capacity;
   __builtin_memcpy(at(bhm, probe.idx), data, bhm->_type->membs);
   bhm->size++;
 }
@@ -206,6 +206,8 @@ bhm_remove(struct bhm* bhm, void* key)
     return;
 
   bhm_node last = idx;
+  if (bhm->_type->deleter)
+    bhm->_type->deleter(bhm, idx);
 
   do {
     if (bhm->bk[idx] < bhm->bk[last] || bhm->bk[idx] == BHM_NONE) {

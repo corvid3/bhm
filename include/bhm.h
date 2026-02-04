@@ -22,7 +22,7 @@ enum bhm_allocation_request
   BHM_SHRINK,
 };
 
-typedef unsigned (*bhm_hasher)(void*);
+typedef unsigned (*bhm_hasher)(void* userdata, void* key);
 typedef void (*bhm_deleter)(struct bhm*, bhm_node);
 typedef bhm_node (*bhm_policy_select)(struct bhm*);
 typedef void (*bhm_policy_insert_hook)(struct bhm*, bhm_node);
@@ -41,7 +41,7 @@ typedef struct bhm_allocator_out (
   *bhm_allocator)(struct bhm const*, enum bhm_allocation_request req);
 
 /* return 1 on equal, 0 otherwise */
-typedef int (*bhm_probe)(struct bhm*, void* lhs, void* rhs);
+typedef int (*bhm_probe)(void* userdata, void* lhs, void* rhs);
 
 struct bhm_allocator_out
 {
